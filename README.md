@@ -10,7 +10,10 @@ Lightweight Rust D-Bus helpers for the Omarchy desktop shell, replacing two resi
 ```bash
 cargo test
 cargo build --release
+python tests/screensaver.py target/release/omarchy-shell-dbus screensaver
 ```
+
+The integration test requires dbus-python and dbus-run-session. It uses a private bus to check both object paths, cookie ownership, concurrent requests, client disconnects and shutdown when the shell closes its pipe.
 
 ## Measured savings (Omarchy 4.6.1, 2026-12-15)
 

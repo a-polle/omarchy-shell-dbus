@@ -106,9 +106,12 @@ impl Shared {
         }
     }
 
-    fn publish_line(&self, line: &str) -> bool {
+    fn publish(&self) -> bool {
         let stdout = io::stdout();
         let mut handle = stdout.lock();
+        // Take the snapshot after acquiring stdout so racing calls and
+        // disconnects cannot publish an older list after a newer one.
+        let line = self.state.lock().unwrap().format_payload();
         if writeln!(handle, "{line}").is_err() || handle.flush().is_err() {
             self.trigger_shutdown();
             return false;
@@ -135,7 +138,7 @@ impl ScreenSaverIface {
             .map(|s| s.as_str().to_string())
             .unwrap_or_default();
 
-        let (cookie, line) = {
+        let cookie = {
             let mut st = self.shared.state.lock().unwrap();
             if st.inhibitors.len() >= MAX_INHIBITORS {
                 return Err(fdo::Error::LimitsExceeded(
@@ -156,10 +159,10 @@ impl ScreenSaverIface {
                     order,
                 },
             );
-            (cookie, st.format_payload())
+            cookie
         };
 
-        if !self.shared.publish_line(&line) {
+        if !self.shared.publish() {
             self.shared.state.lock().unwrap().inhibitors.remove(&cookie);
             return Err(fdo::Error::Failed("idle service disconnected".to_string()));
         }
@@ -172,7 +175,7 @@ impl ScreenSaverIface {
             .map(|s| s.as_str().to_string())
             .unwrap_or_default();
 
-        let line = {
+        {
             let mut st = self.shared.state.lock().unwrap();
             let owned = st
                 .inhibitors
@@ -182,10 +185,9 @@ impl ScreenSaverIface {
                 return;
             }
             st.inhibitors.remove(&cookie);
-            st.format_payload()
-        };
+        }
 
-        self.shared.publish_line(&line);
+        self.shared.publish();
     }
 }
 
@@ -260,18 +262,14 @@ async fn watch_bus_signals(conn: Connection, shared: Arc<Shared>) {
                 if name != old_owner || !new_owner.is_empty() {
                     continue;
                 }
-                let maybe_line = {
+                let changed = {
                     let mut st = shared.state.lock().unwrap();
                     let before = st.inhibitors.len();
                     st.inhibitors.retain(|_, v| v.owner != old_owner);
-                    if st.inhibitors.len() != before {
-                        Some(st.format_payload())
-                    } else {
-                        None
-                    }
+                    st.inhibitors.len() != before
                 };
-                if let Some(line) = maybe_line {
-                    shared.publish_line(&line);
+                if changed {
+                    shared.publish();
                 }
             }
             "NameAcquired" => {
@@ -284,22 +282,14 @@ async fn watch_bus_signals(conn: Connection, shared: Arc<Shared>) {
             "NameLost" => {
                 if let Ok(name) = msg.body().deserialize::<String>() {
                     if name == NAME {
-                        let maybe_line = {
-                            let mut st = shared.state.lock().unwrap();
-                            if st.name_owned {
-                                st.name_owned = false;
-                                if !st.inhibitors.is_empty() {
-                                    st.inhibitors.clear();
-                                    Some(st.format_payload())
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
+                        let mut st = shared.state.lock().unwrap();
+                        if st.name_owned {
+                            st.name_owned = false;
+                            if !st.inhibitors.is_empty() {
+                                st.inhibitors.clear();
+                                drop(st);
+                                shared.publish();
                             }
-                        };
-                        if let Some(line) = maybe_line {
-                            shared.publish_line(&line);
                         }
                     }
                 }
@@ -367,8 +357,7 @@ async fn run_async() -> i32 {
         }
     }
 
-    let initial = shared.state.lock().unwrap().format_payload();
-    if !shared.publish_line(&initial) {
+    if !shared.publish() {
         return 0;
     }
 
