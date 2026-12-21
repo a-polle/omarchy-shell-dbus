@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -538,8 +539,93 @@ enum Event {
     ProfileChanged,
     OwnerChanged(bool),
     GroupsSignal,
+    HyprEvent,
+    LockChanged(bool),
     StdinLine(String),
     StdinEof,
+}
+
+fn hypr_event_relevant(line: &str) -> bool {
+    line.starts_with("activelayout>>")
+        || line.starts_with("activewindow>>")
+        || line.starts_with("openwindow>>")
+        || line.starts_with("closewindow>>")
+        || line.starts_with("workspace>>")
+}
+
+fn poll_delay(has_pending: bool, polling: bool, failed: bool, present: bool, locked: bool) -> Option<Duration> {
+    if has_pending {
+        Some(Duration::from_millis(50))
+    } else if locked {
+        None
+    } else if polling {
+        Some(Duration::from_millis(5000))
+    } else if failed && present {
+        Some(Duration::from_millis(2000))
+    } else {
+        None
+    }
+}
+
+fn open_hypr_event_socket() -> Option<Async<UnixStream>> {
+    let sig = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let runtime = env::var("XDG_RUNTIME_DIR").ok()?;
+    if sig.is_empty() || runtime.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(runtime)
+        .join("hypr")
+        .join(sig)
+        .join(".socket2.sock");
+    let stream = UnixStream::connect(path).ok()?;
+    Async::new(stream).ok()
+}
+
+async fn open_lock_stream() -> Option<(Connection, MessageStream, bool)> {
+    let sys = Connection::system().await.ok()?;
+    let mut initial_locked = false;
+    if let Ok(sid) = env::var("XDG_SESSION_ID") {
+        if !sid.is_empty() {
+            if let Ok(mgr) = Proxy::new(
+                &sys,
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            )
+            .await
+            {
+                if let Ok(path) = mgr
+                    .call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(sid.as_str(),))
+                    .await
+                {
+                    if let Ok(sess) = Proxy::new(
+                        &sys,
+                        "org.freedesktop.login1",
+                        path.as_str(),
+                        "org.freedesktop.login1.Session",
+                    )
+                    .await
+                    {
+                        if let Ok(v) = sess.get_property::<bool>("LockedHint").await {
+                            initial_locked = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(dbus) = fdo::DBusProxy::new(&sys).await {
+        if let Ok(rule) = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.login1")
+            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+            .and_then(|b| b.member("PropertiesChanged"))
+        {
+            let _ = dbus.add_match_rule(rule.build()).await;
+        }
+    }
+    let stream = MessageStream::from(&sys);
+    Some((sys, stream, initial_locked))
 }
 
 async fn run_async() -> i32 {
@@ -601,6 +687,10 @@ async fn run_async() -> i32 {
     let mut stdin_buf = String::new();
 
     let mut stream = MessageStream::from(&conn);
+    let hypr_sock = open_hypr_event_socket();
+    let mut hypr_buf = String::new();
+    let mut lock_watcher = open_lock_stream().await;
+    let mut locked = lock_watcher.as_ref().map(|x| x.2).unwrap_or(false);
     let mut indicator = Indicator::new();
     let mut previous: Option<String> = None;
     let mut polling = false;
@@ -653,17 +743,11 @@ async fn run_async() -> i32 {
         }
     };
 
-    let compute_next_poll = |indicator: &Indicator, polling: bool, failed: bool, present: bool| {
-        if !indicator.pending.is_empty() {
-            Some(Instant::now() + Duration::from_millis(50))
-        } else if polling {
-            Some(Instant::now() + Duration::from_millis(500))
-        } else if failed && present {
-            Some(Instant::now() + Duration::from_millis(2000))
-        } else {
-            None
-        }
-    };
+    let compute_next_poll =
+        |indicator: &Indicator, polling: bool, failed: bool, present: bool, locked: bool| {
+            poll_delay(!indicator.pending.is_empty(), polling, failed, present, locked)
+                .map(|d| Instant::now() + d)
+        };
 
     do_refresh(
         &mut indicator,
@@ -674,7 +758,7 @@ async fn run_async() -> i32 {
         true,
     )
     .await;
-    next_poll = compute_next_poll(&indicator, polling, failed, present);
+    next_poll = compute_next_poll(&indicator, polling, failed, present, locked);
 
     loop {
         let timer_fut = async {
@@ -772,15 +856,75 @@ async fn run_async() -> i32 {
             }
         };
 
+        let hypr_fut = async {
+            let Some(sock) = hypr_sock.as_ref() else {
+                return future::pending::<Event>().await;
+            };
+            let mut raw = [0u8; 4096];
+            loop {
+                while let Some(pos) = hypr_buf.find('\n') {
+                    let line = hypr_buf[..pos].to_string();
+                    hypr_buf.drain(..=pos);
+                    if hypr_event_relevant(&line) {
+                        return Event::HyprEvent;
+                    }
+                }
+                if sock.readable().await.is_err() {
+                    return future::pending::<Event>().await;
+                }
+                let n = unsafe {
+                    libc::read(sock.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len())
+                };
+                if n == 0 {
+                    return future::pending::<Event>().await;
+                }
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    return future::pending::<Event>().await;
+                }
+                hypr_buf.push_str(&String::from_utf8_lossy(&raw[..n as usize]));
+            }
+        };
+
+        let lock_fut = async {
+            let Some((_sys, ref mut lstream, _)) = lock_watcher.as_mut() else {
+                return future::pending::<Event>().await;
+            };
+            while let Some(Ok(msg)) = lstream.next().await {
+                if let Ok((iface, changed, _invalidated)) = msg.body().deserialize::<(
+                    String,
+                    HashMap<String, zbus::zvariant::OwnedValue>,
+                    Vec<String>,
+                )>() {
+                    if iface == "org.freedesktop.login1.Session" {
+                        if let Some(val) = changed.get("LockedHint") {
+                            if let Ok(b) = bool::try_from(val) {
+                                return Event::LockChanged(b);
+                            }
+                        }
+                    }
+                }
+            }
+            future::pending::<Event>().await
+        };
+
         let ev = future::race(
-            future::race(timer_fut, inotify_fut),
-            future::race(bus_fut, stdin_fut),
+            future::race(
+                future::race(timer_fut, inotify_fut),
+                future::race(bus_fut, stdin_fut),
+            ),
+            future::race(hypr_fut, lock_fut),
         )
         .await;
 
         match ev {
             Event::StdinEof => break,
-            Event::Tick => {
+            Event::Tick | Event::HyprEvent => {
                 do_refresh(
                     &mut indicator,
                     &mut previous,
@@ -790,7 +934,22 @@ async fn run_async() -> i32 {
                     false,
                 )
                 .await;
-                next_poll = compute_next_poll(&indicator, polling, failed, present);
+                next_poll = compute_next_poll(&indicator, polling, failed, present, locked);
+            }
+            Event::LockChanged(is_locked) => {
+                locked = is_locked;
+                if !locked {
+                    do_refresh(
+                        &mut indicator,
+                        &mut previous,
+                        &mut polling,
+                        &mut failed,
+                        false,
+                        false,
+                    )
+                    .await;
+                }
+                next_poll = compute_next_poll(&indicator, polling, failed, present, locked);
             }
             Event::Settle => {
                 settle_at = None;
@@ -803,7 +962,7 @@ async fn run_async() -> i32 {
                     true,
                 )
                 .await;
-                next_poll = compute_next_poll(&indicator, polling, failed, present);
+                next_poll = compute_next_poll(&indicator, polling, failed, present, locked);
             }
             Event::ProfileChanged | Event::GroupsSignal => {
                 settle_at = Some(Instant::now() + Duration::from_millis(200));
@@ -834,7 +993,7 @@ async fn run_async() -> i32 {
                         false,
                     )
                     .await;
-                    next_poll = compute_next_poll(&indicator, polling, failed, present);
+                    next_poll = compute_next_poll(&indicator, polling, failed, present, locked);
                 }
             }
         }
@@ -892,5 +1051,30 @@ mod tests {
             profile_path(Some((&env, Path::new("/")))),
             PathBuf::from("/xdg/fcitx5/profile")
         );
+    }
+
+    #[test]
+    fn poll_delay_pauses_when_locked_and_relaxes_when_idle() {
+        assert_eq!(
+            poll_delay(true, true, false, true, true),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(poll_delay(false, true, false, true, true), None);
+        assert_eq!(
+            poll_delay(false, true, false, true, false),
+            Some(Duration::from_millis(5000))
+        );
+        assert_eq!(
+            poll_delay(false, false, true, true, false),
+            Some(Duration::from_millis(2000))
+        );
+        assert_eq!(poll_delay(false, false, false, true, false), None);
+    }
+
+    #[test]
+    fn hypr_event_filter_matches_layout_and_focus_events() {
+        assert!(hypr_event_relevant("activelayout>>at-translated,German"));
+        assert!(hypr_event_relevant("activewindow>>foot,bash"));
+        assert!(!hypr_event_relevant("mousev2>>100,200"));
     }
 }
