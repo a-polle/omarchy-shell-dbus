@@ -218,13 +218,7 @@ async fn watch_stdin_eof(shared: Arc<Shared>) {
         if async_stdin.readable().await.is_err() {
             break;
         }
-        let n = unsafe {
-            libc::read(
-                async_stdin.as_raw_fd(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-            )
-        };
+        let n = unsafe { libc::read(async_stdin.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n == 0 {
             break;
         }

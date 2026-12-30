@@ -368,7 +368,8 @@ impl Indicator {
             state.methods.first().map(String::as_str).unwrap_or("")
         };
 
-        let Some((following, index)) = cycle_choice(&state.methods, current, &devices.keyboards, step)
+        let Some((following, index)) =
+            cycle_choice(&state.methods, current, &devices.keyboards, step)
         else {
             return Ok(());
         };
@@ -523,7 +524,11 @@ impl InotifyWatch {
                     .position(|&b| b == 0)
                     .unwrap_or(name_slice.len());
                 if let Ok(name) = std::str::from_utf8(&name_slice[..nul]) {
-                    if self.wds.iter().any(|(wd, target)| *wd == ev.wd && target == name) {
+                    if self
+                        .wds
+                        .iter()
+                        .any(|(wd, target)| *wd == ev.wd && target == name)
+                    {
                         return true;
                     }
                 }
@@ -545,21 +550,45 @@ enum Event {
     StdinEof,
 }
 
-fn hypr_event_relevant(line: &str) -> bool {
-    line.starts_with("activelayout>>")
-        || line.starts_with("activewindow>>")
-        || line.starts_with("openwindow>>")
-        || line.starts_with("closewindow>>")
-        || line.starts_with("workspace>>")
+fn hypr_event_relevant(line: &str, focus: &mut String) -> bool {
+    // Hyprland emits activewindow and activewindowv2 on title changes too.
+    // Use only the address. Two terminals can have identical titles.
+    let Some((event, data)) = line.split_once(">>") else {
+        return false;
+    };
+    match event {
+        "activewindowv2" => {
+            if !data.is_empty() && data == focus {
+                return false;
+            }
+            focus.clear();
+            focus.push_str(data);
+            true
+        }
+        "openwindow" | "closewindow" | "workspace" | "activespecial" | "configreloaded" => {
+            focus.clear();
+            true
+        }
+        "activelayout" => true,
+        _ => false,
+    }
 }
 
-fn poll_delay(has_pending: bool, polling: bool, failed: bool, present: bool, locked: bool) -> Option<Duration> {
+fn poll_delay(
+    has_pending: bool,
+    polling: bool,
+    failed: bool,
+    present: bool,
+    locked: bool,
+) -> Option<Duration> {
     if has_pending {
         Some(Duration::from_millis(50))
     } else if locked {
         None
     } else if polling {
-        Some(Duration::from_millis(5000))
+        // An external Fcitx shortcut can change the engine in the same window
+        // without a group or layout signal. Allow time for the bus round trip.
+        Some(Duration::from_millis(480))
     } else if failed && present {
         Some(Duration::from_millis(2000))
     } else {
@@ -582,49 +611,41 @@ fn open_hypr_event_socket() -> Option<Async<UnixStream>> {
 }
 
 async fn open_lock_stream() -> Option<(Connection, MessageStream, bool)> {
+    let sid = env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty())?;
     let sys = Connection::system().await.ok()?;
-    let mut initial_locked = false;
-    if let Ok(sid) = env::var("XDG_SESSION_ID") {
-        if !sid.is_empty() {
-            if let Ok(mgr) = Proxy::new(
-                &sys,
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1",
-                "org.freedesktop.login1.Manager",
-            )
-            .await
-            {
-                if let Ok(path) = mgr
-                    .call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(sid.as_str(),))
-                    .await
-                {
-                    if let Ok(sess) = Proxy::new(
-                        &sys,
-                        "org.freedesktop.login1",
-                        path.as_str(),
-                        "org.freedesktop.login1.Session",
-                    )
-                    .await
-                    {
-                        if let Ok(v) = sess.get_property::<bool>("LockedHint").await {
-                            initial_locked = v;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(dbus) = fdo::DBusProxy::new(&sys).await {
-        if let Ok(rule) = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender("org.freedesktop.login1")
-            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-            .and_then(|b| b.member("PropertiesChanged"))
-        {
-            let _ = dbus.add_match_rule(rule.build()).await;
-        }
-    }
+    let bus = "org.freedesktop.login1";
+    let mgr = Proxy::new(
+        &sys,
+        bus,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await
+    .ok()?;
+    let path: zbus::zvariant::OwnedObjectPath =
+        mgr.call("GetSession", &(sid.as_str(),)).await.ok()?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(bus)
+        .ok()?
+        .path(path.as_str())
+        .ok()?
+        .interface("org.freedesktop.DBus.Properties")
+        .ok()?
+        .member("PropertiesChanged")
+        .ok()?
+        .build();
+    fdo::DBusProxy::new(&sys)
+        .await
+        .ok()?
+        .add_match_rule(rule)
+        .await
+        .ok()?;
     let stream = MessageStream::from(&sys);
+    let session = Proxy::new(&sys, bus, path.as_str(), "org.freedesktop.login1.Session")
+        .await
+        .ok()?;
+    let initial_locked = session.get_property::<bool>("LockedHint").await.ok()?;
     Some((sys, stream, initial_locked))
 }
 
@@ -668,11 +689,7 @@ async fn run_async() -> i32 {
     let mut inotify = InotifyWatch::new().ok();
     let initial_owner = owner_environment(&conn).await;
     if let Some(w) = inotify.as_mut() {
-        let p = profile_path(
-            initial_owner
-                .as_ref()
-                .map(|(e, c)| (e, c.as_path())),
-        );
+        let p = profile_path(initial_owner.as_ref().map(|(e, c)| (e, c.as_path())));
         w.bind(&p);
     }
 
@@ -689,6 +706,7 @@ async fn run_async() -> i32 {
     let mut stream = MessageStream::from(&conn);
     let hypr_sock = open_hypr_event_socket();
     let mut hypr_buf = String::new();
+    let mut focus = String::new();
     let mut lock_watcher = open_lock_stream().await;
     let mut locked = lock_watcher.as_ref().map(|x| x.2).unwrap_or(false);
     let mut indicator = Indicator::new();
@@ -700,11 +718,11 @@ async fn run_async() -> i32 {
     let mut settle_at: Option<Instant> = None;
 
     let do_refresh = async |indicator: &mut Indicator,
-                                previous: &mut Option<String>,
-                                polling: &mut bool,
-                                failed: &mut bool,
-                                refresh_methods: bool,
-                                invalidate_groups: bool| {
+                            previous: &mut Option<String>,
+                            polling: &mut bool,
+                            failed: &mut bool,
+                            refresh_methods: bool,
+                            invalidate_groups: bool| {
         if invalidate_groups || *failed {
             indicator.invalidate();
         }
@@ -745,8 +763,14 @@ async fn run_async() -> i32 {
 
     let compute_next_poll =
         |indicator: &Indicator, polling: bool, failed: bool, present: bool, locked: bool| {
-            poll_delay(!indicator.pending.is_empty(), polling, failed, present, locked)
-                .map(|d| Instant::now() + d)
+            poll_delay(
+                !indicator.pending.is_empty(),
+                polling,
+                failed,
+                present,
+                locked,
+            )
+            .map(|d| Instant::now() + d)
         };
 
     do_refresh(
@@ -829,11 +853,7 @@ async fn run_async() -> i32 {
                     return Event::StdinEof;
                 }
                 let n = unsafe {
-                    libc::read(
-                        async_stdin.as_raw_fd(),
-                        raw.as_mut_ptr().cast(),
-                        raw.len(),
-                    )
+                    libc::read(async_stdin.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len())
                 };
                 if n == 0 {
                     return Event::StdinEof;
@@ -865,16 +885,14 @@ async fn run_async() -> i32 {
                 while let Some(pos) = hypr_buf.find('\n') {
                     let line = hypr_buf[..pos].to_string();
                     hypr_buf.drain(..=pos);
-                    if hypr_event_relevant(&line) {
+                    if hypr_event_relevant(&line, &mut focus) && !locked {
                         return Event::HyprEvent;
                     }
                 }
                 if sock.readable().await.is_err() {
                     return future::pending::<Event>().await;
                 }
-                let n = unsafe {
-                    libc::read(sock.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len())
-                };
+                let n = unsafe { libc::read(sock.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len()) };
                 if n == 0 {
                     return future::pending::<Event>().await;
                 }
@@ -1062,7 +1080,7 @@ mod tests {
         assert_eq!(poll_delay(false, true, false, true, true), None);
         assert_eq!(
             poll_delay(false, true, false, true, false),
-            Some(Duration::from_millis(5000))
+            Some(Duration::from_millis(480))
         );
         assert_eq!(
             poll_delay(false, false, true, true, false),
@@ -1073,8 +1091,20 @@ mod tests {
 
     #[test]
     fn hypr_event_filter_matches_layout_and_focus_events() {
-        assert!(hypr_event_relevant("activelayout>>at-translated,German"));
-        assert!(hypr_event_relevant("activewindow>>foot,bash"));
-        assert!(!hypr_event_relevant("mousev2>>100,200"));
+        let mut focus = String::new();
+        let mut check = |line| hypr_event_relevant(line, &mut focus);
+        assert!(check("activelayout>>at-translated,German"));
+        assert!(check("activewindowv2>>dead1"));
+        for _ in 0..600 {
+            assert!(!check("windowtitlev2>>dead1,working"));
+            assert!(!check("activewindow>>foot,bash"));
+            assert!(!check("activewindowv2>>dead1"));
+        }
+        assert!(check("activewindowv2>>dead2"));
+        assert!(check("closewindow>>dead2"));
+        assert!(check("activewindowv2>>dead2"));
+        assert!(check("activewindowv2>>"));
+        assert!(check("activewindowv2>>"));
+        assert!(!check("mousev2>>100,200"));
     }
 }

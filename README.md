@@ -1,26 +1,19 @@
 # omarchy-shell-dbus
 
-Lightweight Rust D-Bus helpers for the Omarchy desktop shell, replacing two resident Python + PyGObject processes with one small binary:
+Two Rust helpers for the Omarchy shell. Run one command per process.
 
-- `omarchy-shell-dbus screensaver`: drop-in replacement for `shell/plugins/services/idle/screensaver.py` (`org.freedesktop.ScreenSaver` on `/org/freedesktop/ScreenSaver` and `/ScreenSaver`).
-- `omarchy-shell-dbus input-method`: drop-in replacement for `default/input-methods/indicator.py` (Fcitx5 `Controller1` watcher with cached group methods, Linux `inotify` profile tracking, and `cycle` / `cycle back` commands on stdin).
+- `omarchy-shell-dbus screensaver` handles idle inhibition on both ScreenSaver D-Bus paths. It releases each client's requests when that client disconnects.
+- `omarchy-shell-dbus input-method` reports the active Fcitx5 input method. Send `cycle` or `cycle back` on standard input to switch.
+
+The input watcher tracks the focused window by address. A terminal can change its title on every line without triggering a fresh query. A 480 ms check catches shortcuts that switch input methods silently. Routine polling pauses when the current session locks.
 
 ## Build and test
 
-```bash
-cargo test
-cargo build --release
+The integration tests use private buses and a mock input service. They need Python, dbus-python, PyGObject and `dbus-run-session`.
+
+```sh
+cargo test --locked
+cargo build --release --locked
 python tests/screensaver.py target/release/omarchy-shell-dbus screensaver
+python tests/input_method.py target/release/omarchy-shell-dbus input-method
 ```
-
-The integration test requires dbus-python and dbus-run-session. It uses a private bus to check both object paths, cookie ownership, concurrent requests, client disconnects and shutdown when the shell closes its pipe.
-
-## Measured savings (Omarchy 4.6.1, 2026-12-15)
-
-| Subcommand | Machine | Python PSS | Rust PSS | Python cold start | Rust cold start |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `screensaver` | i7-11370H | 16.8 MiB | 1.8 MiB | n/a | n/a |
-| `input-method` | i7-11370H | 16.7 MiB | 1.9 MiB | 79.4 ms | 1.5 ms |
-| `input-method` | i7-3667U (2012) | 18.3 MiB | 1.9 MiB | 149.0 ms | 4.2 ms |
-
-License: MIT.
