@@ -7,7 +7,19 @@ Two Rust helpers for the Omarchy shell. Run one command per process.
 
 The input watcher tracks the focused window by address. A terminal can change its title on every line without triggering a fresh query. A 480 ms check catches shortcuts that switch input methods silently. Routine polling pauses when the current session locks.
 
-## Build and test
+## Install
+
+From the checkout on Linux, use a current Rust toolchain.
+
+```sh
+cargo install --locked --path .
+export PATH="$HOME/.cargo/bin:$PATH"
+omarchy-shell-dbus --version
+```
+
+These are long-running processes. Read one JSON object per line of standard output. For example, the screensaver starts with `{"inhibitors":[]}`. Run it only if your desktop leaves the ScreenSaver bus name free. The input watcher needs Fcitx5. Keep its standard input open to send commands.
+
+## Test without a running shell
 
 The integration tests use private buses and a mock input service. They need Python, dbus-python, PyGObject and `dbus-run-session`.
 
